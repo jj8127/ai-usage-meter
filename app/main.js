@@ -15,6 +15,7 @@ import {
   SCALES, CLAUDE_PLANS, widgetSize, readConfig, writeConfig, configPath,
   restorePosition, clampToDisplay,
 } from "./config.js";
+import { taskbarBand, yOffTaskbar, bottomBarHeight } from "./placement.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -41,7 +42,7 @@ let reduceMotion = false;
 
 // 개발용 플래그로 도는 중인가. 이때는 작업표시줄을 따라 숨지 않는다.
 // 숨은 작업표시줄에 맞춰 위젯이 사라지면 캡처도 점검도 할 수 없다.
-const IS_DEV_RUN = ["--shot", "--movetest", "--clicktest", "--motiontest", "--tbtest", "--ztest", "--scaletest", "--holdtest"]
+const IS_DEV_RUN = ["--shot", "--movetest", "--droptest", "--clicktest", "--motiontest", "--tbtest", "--ztest", "--scaletest", "--holdtest"]
   .some((f) => process.argv.includes(f));
 
 const cache = createCache();
@@ -333,7 +334,12 @@ function setOpenAtLogin(enabled) {
 
 function createWidget() {
   const size = widgetSize(config);
-  const { x, y, clamped } = restorePosition(config, size);
+  const restored = restorePosition(config, size);
+  // 예전 버전은 작업표시줄 띠 위에 두는 것을 허용했다. 그 자리로 저장된 값이면
+  // 여기서 한 번 띠 위로 올리고 저장한다(아래 clamped).
+  const x = restored.x;
+  const y = yAwayFromTaskbar({ x, y: restored.y, ...size });
+  const clamped = restored.clamped || y !== restored.y;
 
   widget = new BrowserWindow({
     x, y,
@@ -413,13 +419,24 @@ function enforceBounds() {
   const size = widgetSize(config);
   const now = widget.getBounds();
   const want = { ...clampToDisplay(now, size), ...size };
+  // 작업표시줄 띠에 놓았으면 띠 바로 위로 붙인다. 손을 뗀 순간에 한 번만 일어나고
+  // 저장되므로, 나중에 작업표시줄이 오르내려도 위젯은 움직이지 않는다.
+  want.y = yAwayFromTaskbar(want);
 
   if (now.x !== want.x || now.y !== want.y || now.width !== want.width || now.height !== want.height) {
     widget.setBounds(want);
   }
   if (SYNC_TRACE) console.log(`[bounds] now=${now.x},${now.y} ${now.width}x${now.height} -> want=${want.x},${want.y} ${want.width}x${want.height}`);
-  // 우리가 잠깐 비켜 둔 자리는 저장하지 않는다. 사용자가 끌어다 둔 자리만 남긴다.
-  if (!shifting) persist({ x: want.x, y: want.y });
+  persist({ x: want.x, y: want.y });
+}
+
+/** 작업표시줄 띠에 걸치지 않는 y. 걸치지 않으면 그대로다. */
+function yAwayFromTaskbar(rect) {
+  const display = screen.getDisplayMatching({
+    x: Math.round(rect.x), y: Math.round(rect.y), width: rect.width, height: rect.height,
+  });
+  const seen = seenBands.get(display.id) ?? config.taskbarBandDip;
+  return yOffTaskbar(rect, display, taskbarBand(display, seen));
 }
 
 /**
@@ -450,12 +467,12 @@ function applyZoom() {
  * ------------------------------------------------------------------ */
 
 let taskbarWatcher = null;
-/** 마지막으로 올라와 있던 작업표시줄 사각형들(창 좌표). 자리를 피할 때 쓴다. */
-let taskbarBars = [];
-/** 잠깐 비키기 전의 y. 비켜 있지 않으면 null. */
-let shiftedFrom = null;
-/** 우리가 옮기는 중. 그동안의 'moved'는 저장하지 않는다. */
-let shifting = false;
+/**
+ * 모니터별로 본 아래쪽 작업표시줄 높이(DIP). 자동 숨김이면 작업 영역으로는 띠
+ * 높이를 알 수 없어, 작업표시줄이 올라와 있을 때 잰 값을 쓴다.
+ * @type {Map<number, number>}
+ */
+const seenBands = new Map();
 let taskbarShown = true;
 let taskbarReadingSeen = false;
 let fadeTimer = null;
@@ -491,9 +508,9 @@ function startTaskbarWatcher() {
     for (const line of lines) {
       const t = line.trim();
       if (SYNC_TRACE) console.log(`[tb] 감시 응답 ${JSON.stringify(t)}`);
-      // "0" 또는 "1 <셸이 위에 올렸나> <사각형들>".
-      const [state, over, ...rects] = t.split(" ");
-      if (state === "0" || state === "1") applyTaskbarState(state === "1", over === "1", rects);
+      // "0" 또는 "1 <사각형들>".
+      const [state, ...rects] = t.split(" ");
+      if (state === "0" || state === "1") applyTaskbarState(state === "1", rects);
     }
   });
 
@@ -512,12 +529,11 @@ function stopTaskbarWatcher() {
   child.kill();
 }
 
-function applyTaskbarState(shown, shellOver = false, rects = []) {
+function applyTaskbarState(shown, rects = []) {
   taskbarReadingSeen = true;
   const rising = shown && !taskbarShown;
   taskbarShown = shown;
-  if (shown) taskbarBars = parseBars(rects);
-  applyShellOverlay(shown && shellOver);
+  if (shown) learnTaskbarBands(parseBars(rects));
   syncWidgetVisibility();
   // 따라가기를 꺼 둔 경우 위젯은 이미 떠 있으므로 보임 전환이 일어나지 않는다.
   // 그때도 작업표시줄이 올라오는 순간에 다시 올려 줘야 가려지지 않는다.
@@ -525,69 +541,27 @@ function applyTaskbarState(shown, shellOver = false, rects = []) {
 }
 
 /**
- * 작업표시줄 아래로 깔리지 않게 위젯을 그 위로 비켜 세운다.
+ * 올라온 작업표시줄의 높이를 모니터별로 적어 둔다.
  *
- * 최상위로 다시 올리는 것(raise)만으로는 모자란 순간이 있다. **시작 메뉴가 열려
- * 있는 동안** 셸은 작업표시줄을 자기 층에 올려 두고, 위젯을 아무리 다시 올려도 그
- * 아래에 깔린다. 실측: 위젯 창은 보임(13,1027~1091)인데 화면에는 작업표시줄
- * (1032~1080)만 보이고 위젯은 한 조각도 보이지 않았다.
- *
- * 그래서 겹치지 않게 자리를 옮긴다. 겹침은 우리가 피할 수 있고, 층싸움은 아니다.
- * 올리기만 하고 내리지는 않는다. 작업표시줄을 따라 오르내리면 보일 때마다 자리가
- * 흔들린다.
+ * 처음 재 보니 짐작(기본 48)보다 띠가 높으면, 지금 자리가 띠에 걸칠 수 있다. 그때만
+ * 한 번 띠 위로 올리고 저장한다. 띠 높이는 바뀌지 않으므로 다시 움직일 일은 없다.
+ * 작업표시줄이 오르내릴 때마다 위젯을 옮기지 않는다(0.1.3의 "시작 메뉴 동안 비키기"는
+ * 자리가 흔들린다는 불만으로 없앴다).
  */
-/**
- * 셸이 작업표시줄을 앱보다 위 층에 올려 둔 동안(시작 메뉴 등)만 잠깐 비킨다.
- *
- * 이 위젯은 작업표시줄 **위에 겹쳐 뜨는** 오버레이다. 사용자가 거기에 두는 것이
- * 제자리이고, 평소에는 실제로 작업표시줄을 덮는다(실측). 그런데 시작 메뉴가
- * 열려 있는 동안만은 셸이 작업표시줄을 자기 층에 올려, 아무리 최상위로 올려도
- * 그 아래에 깔린다. 그 층은 앱이 못 올라간다.
- *
- * 그래서 그동안만 작업표시줄 위로 비켰다가, 닫히면 원래 자리로 돌려놓는다.
- * **저장하지 않는다.** 사용자가 놓은 자리는 그대로 남는다.
- */
-function applyShellOverlay(over) {
-  if (!widget || widget.isDestroyed()) return;
-
-  if (over) {
-    if (shiftedFrom !== null) return;                      // 이미 비켜 있다
-    if (Date.now() - lastMovedAt < DRAG_HOLD_MS) return;   // 끌고 있는 중
-    const now = widget.getBounds();
-    const y = capAboveTaskbar(now);
-    if (y === now.y) return;                               // 겹치지 않는다
-    shiftedFrom = now.y;
-    moveWidgetY(y);
-    if (SYNC_TRACE) console.log(`[tb] 시작 메뉴 동안 비킴 ${now.y} -> ${y}`);
-    return;
+function learnTaskbarBands(bars) {
+  if (!bars.length) return;
+  let grew = false;
+  for (const display of screen.getAllDisplays()) {
+    const h = bottomBarHeight(bars, display);
+    if (h === null || seenBands.get(display.id) === h) continue;
+    grew ||= h > (seenBands.get(display.id) ?? config.taskbarBandDip ?? 0);
+    seenBands.set(display.id, h);
   }
+  const widest = Math.max(...seenBands.values());
+  if (widest > 0 && widest !== config.taskbarBandDip) persist({ taskbarBandDip: widest });
 
-  if (shiftedFrom === null) return;
-  const back = shiftedFrom;
-  shiftedFrom = null;
-  moveWidgetY(back);
-  if (SYNC_TRACE) console.log(`[tb] 제자리로 ${back}`);
-}
-
-/** 우리가 옮기는 동안의 'moved'는 저장하지 않는다. 사용자가 둔 자리가 아니다. */
-function moveWidgetY(y) {
-  shifting = true;
-  widget.setBounds({ ...widget.getBounds(), y });
-  setTimeout(() => { shifting = false; }, 300);
-}
-
-/**
- * 작업표시줄에 깔리지 않는 y. 겹치지 않으면 그대로 돌려준다.
- * 잠깐 비킬 때만 쓴다. 저장되는 자리가 아니다.
- */
-function capAboveTaskbar(bounds) {
-  let y = bounds.y;
-  for (const bar of taskbarBars) {
-    if (bounds.x + bounds.width <= bar.x || bar.x + bar.width <= bounds.x) continue;  // 다른 모니터
-    const top = Math.round(bar.y - bounds.height);
-    if (y + bounds.height > bar.y && top >= screen.getDisplayMatching(bounds).bounds.y) y = top;
-  }
-  return y;
+  // 끌고 있는 중이면 놓는 순간(enforceBounds)에 맞춰진다.
+  if (grew && !pressing && Date.now() - lastMovedAt >= DRAG_HOLD_MS) enforceBounds();
 }
 
 /** 감시가 보낸 "l,t,r,b" 문자열들을 창 좌표(DIP) 사각형으로 바꾼다. */
@@ -1118,6 +1092,8 @@ if (!app.requestSingleInstanceLock()) {
 
     // --movetest: 창을 화면 밖으로 옮겨 보고 되돌아오는지, 좌표가 저장되는지 확인한다.
     if (process.argv.includes("--movetest")) await moveTestAndExit();
+    // --droptest: 작업표시줄 띠에 놓으면 위로 붙고, 그 뒤로는 움직이지 않는지 확인한다.
+    if (process.argv.includes("--droptest")) await dropTestAndExit();
 
     // --clicktest: 설정 버튼을 눌러 팝업까지 이어지는지 확인한다.
     if (process.argv.includes("--clicktest")) await clickTestAndExit();
@@ -1596,6 +1572,55 @@ $i=0; foreach ($r in $rows) { ($i.ToString() + '>' + $r); $i++ }`;
     console.log("[movetest] 화면 안으로 되돌아왔나:",
       after.x + after.width <= area.x + area.width);
 
+    writeConfig(config);
+    app.exit(0);
+  }
+
+  /**
+   * 작업표시줄 띠 규칙을 눈 없이 확인한다.
+   * 띠에 놓으면 바로 위로 붙는지, 다른 곳은 그대로인지, 작업표시줄이 오르내려도
+   * 움직이지 않는지 본다. 끝나면 원래 좌표로 되돌려 저장한다.
+   */
+  async function dropTestAndExit() {
+    const settle = (ms) => new Promise((r) => setTimeout(r, ms));
+    const saved = { x: config.x, y: config.y };
+    const d = screen.getPrimaryDisplay();
+    const bottom = d.bounds.y + d.bounds.height;
+    const { height } = widgetSize(config);
+    // 감시가 보내는 것과 같은 화면 픽셀 사각형을 만든다.
+    const bar = screen.dipToScreenRect(widget, { x: d.bounds.x, y: bottom - 48, width: d.bounds.width, height: 48 });
+    const barText = `${bar.x},${bar.y},${bar.x + bar.width},${bar.y + bar.height}`;
+    applyTaskbarState(true, [barText]);
+    const band = taskbarBand(d, seenBands.get(d.id));
+
+    const drop = async (x, y) => {
+      pressBounds = widget.getBounds();
+      widget.setPosition(x, y);
+      ipcMain.emit("widget-mouseup", {});
+      await settle(500);
+      return widget.getBounds();
+    };
+
+    const inBand = await drop(d.bounds.x + 40, bottom - 20);
+    // 125% 같은 배율에서는 반올림으로 1px 위에 놓일 수 있다. 기준은 띠에 걸치지 않는 것이다.
+    console.log("[droptest] 띠 높이:", band, "| 띠에 놓음 -> y:", inBand.y,
+      `(띠 위쪽 끝 ${bottom - band})`, "| 띠에 걸치나:", inBand.y + inBand.height > bottom - band,
+      "(기대 false) | 저장값:", config.y);
+
+    const free = await drop(d.bounds.x + 300, d.bounds.y + 200);
+    console.log("[droptest] 화면 가운데에 놓음 -> y:", free.y, `(기대 ${d.bounds.y + 200})`);
+
+    const edge = await drop(d.bounds.x + 40, bottom - band - height);
+    for (let i = 0; i < 6; i++) {
+      applyTaskbarState(i % 2 === 0, i % 2 === 0 ? [barText] : []);
+      await settle(150);
+    }
+    const after = widget.getBounds();
+    console.log("[droptest] 작업표시줄 6번 오르내림 -> 위치 그대로:",
+      after.x === edge.x && after.y === edge.y, `(${edge.y} -> ${after.y})`);
+
+    if (saveTimer) clearTimeout(saveTimer);
+    Object.assign(config, saved);
     writeConfig(config);
     app.exit(0);
   }

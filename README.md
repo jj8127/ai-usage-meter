@@ -24,7 +24,7 @@ So every number on screen is **percent left** and **time until reset** — never
 |---|---|
 | **Always-on strip** | Both providers, each with a 5-hour (`5H`) and weekly (`WK`) row: bar, percent left, time to reset |
 | **Follows the taskbar** | Auto-hide taskbar slides down, the strip goes with it; slides up, it comes back |
-| **Drag anywhere** | The whole strip is the drag handle. Position is restored at boot. Lockable |
+| **Drag anywhere** | The whole strip is the drag handle. Dropping it on the taskbar strip snaps it just above. Position is restored at boot. Lockable |
 | **Burn-rate forecast** | From the percentages alone: `runs out in 2d 1h` or `~62% left at reset` |
 | **Threshold alerts** | At 25% / 10% left, and when the forecast says you will run out before the reset |
 | **Starts with Windows** | Registered through Electron's login-item API, toggleable in-app |

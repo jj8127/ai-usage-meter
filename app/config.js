@@ -142,9 +142,9 @@ export function defaultPosition(size) {
  * 드래그나 크기 변경으로 화면 밖으로 나가지 않게 막는다 (오류 예방).
  *
  * 작업 영역(workArea)이 아니라 **모니터 전체(bounds)**를 기준으로 한다.
- * 이 위젯은 작업표시줄 위에 겹쳐 뜨는 오버레이이고, 사용자가 일부러 맨 아래에
- * 둔다. 작업 영역으로 자르면 작업표시줄이 자리를 차지할 때마다 위로 밀려나
+ * 작업 영역으로 자르면 작업표시줄이 자리를 차지할 때마다 값이 바뀌어
  * "가만히 뒀는데 위젯이 움직였다"가 된다. 실제로 1096 -> 1034로 밀렸다.
+ * 작업표시줄 띠는 따로 막는다(placement.js).
  */
 export function clampToDisplay(bounds, size) {
   const area = screen.getDisplayMatching({
